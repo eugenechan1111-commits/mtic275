@@ -365,9 +365,6 @@ input:focus,select:focus,textarea:focus{border-color:var(--teal-500);box-shadow:
       </div>
       <button type="submit" class="login-btn">Sign In</button>
     </form>
-    <div style="margin-top:16px;text-align:center">
-      <a href="#" onclick="resetAdminPassword();return false" style="color:rgba(255,255,255,.45);font-size:.75rem;text-decoration:none" id="reset-admin-link">Forgot password? Reset admin access</a>
-    </div>
   </div>
 </div>
 
@@ -1154,7 +1151,8 @@ let ACCOUNTS = [
 // ══════════════════════════════════════════
 const SUPABASE_URL = 'https://giedlruyostsdhlykzog.supabase.co';
 const SUPABASE_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImdpZWRscnV5b3N0c2RobHlrem9nIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzcxNDMwMjksImV4cCI6MjA5MjcxOTAyOX0.DmJ2gKQ-Xt-IVnJoLQnpMzKQtrmNJ2kL3i18yrajC-4';
-const sb = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+// Session is kept per browser tab, so closing the tab signs the user out.
+const sb = supabase.createClient(SUPABASE_URL, SUPABASE_KEY, { auth: { storage: window.sessionStorage } });
 
 function showLoading(show, msg='Loading…'){
   const el = document.getElementById('loading-overlay');
@@ -1186,23 +1184,9 @@ async function loadAllData(){
 
     // Users
     showLoading(true, 'Loading users…');
-    const { data: usrs, error: uErr } = await sb.from('users').select('*').order('created_at');
+    const { data: usrs, error: uErr } = await sb.from('profiles').select('*').order('created_at');
     if(uErr) throw uErr;
-    USERS.length = 0;
-    usrs.forEach(u => USERS.push({ username:u.username, hash:u.password_hash, name:u.name, role:u.role, roleLabel:ROLE_LABELS[u.role]||u.role }));
-
-    // Recovery: if users table is empty, seed a temporary admin
-    if(USERS.length === 0){
-      const tmpPw  = 'Admin@' + new Date().getFullYear();
-      const tmpHash = await sha256(tmpPw);
-      await sb.from('users').insert({ username:'admin', password_hash:tmpHash, name:'Administrator', role:'admin' });
-      USERS.push({ username:'admin', hash:tmpHash, name:'Administrator', role:'admin', roleLabel:'Administrator' });
-      // Show recovery notice on login screen after it renders
-      setTimeout(()=>{
-        const el = document.getElementById('login-error');
-        if(el){ el.textContent = `No users found — temporary admin created. Username: admin  Password: ${tmpPw}`; el.style.background='#fef3c7'; el.style.color='#92400e'; el.style.borderColor='#f59e0b'; el.classList.add('show'); }
-      }, 500);
-    }
+    USERS = usrs.map(u => ({ id:u.id, username:u.username, name:u.name, role:u.role, roleLabel:ROLE_LABELS[u.role]||u.role }));
 
     // Transactions
     showLoading(true, 'Loading transactions…');
@@ -2474,69 +2458,71 @@ function cancelUserEdit(){
   document.getElementById('uf-cancel-btn').style.display = 'none';
 }
 
+// User changes go through the manage-users function, which checks the caller is an admin.
+async function manageUsers(payload){
+  const { data, error } = await sb.functions.invoke('manage-users', { body: payload });
+  if(!error) return data;
+  let msg = error.message;
+  try{ msg = (await error.context.json()).error || msg; }catch(_){}
+  throw new Error(msg);
+}
+
 async function submitUserForm(){
   const editingUsername = document.getElementById('uf-edit-username').value;
   const username  = document.getElementById('uf-username').value.trim().toLowerCase();
   const name      = document.getElementById('uf-name').value.trim();
   const role      = document.getElementById('uf-role').value;
-  const rawPw     = document.getElementById('uf-password').value;
+  const password  = document.getElementById('uf-password').value;
+  const btn       = document.getElementById('uf-submit-btn');
 
   if(!username || !name){ toast('Username and display name are required.'); return; }
-  if(!/^[a-z0-9._-]+$/.test(username)){ toast('Username may only contain letters, numbers, . _ -'); return; }
+  if(!editingUsername && !password){ toast('Password is required for new users.'); return; }
+  if(password && password.length < 8){ toast('Password must be at least 8 characters.'); return; }
 
-  if(editingUsername){
-    // Edit mode
-    const idx = USERS.findIndex(u=>u.username===editingUsername);
-    if(idx === -1) return;
-    const isLastAdmin = USERS[idx].role==='admin' && USERS.filter(u=>u.role==='admin').length===1;
-    if(isLastAdmin && role !== 'admin'){ toast('Cannot demote the last administrator.'); return; }
-    USERS[idx].name = name;
-    USERS[idx].role = role;
-    const updatePayload = { name, role };
-    if(rawPw){
-      USERS[idx].hash = await sha256(rawPw);
-      updatePayload.password_hash = USERS[idx].hash;
+  btn.disabled = true;
+  try{
+    if(editingUsername){
+      const u = USERS.find(x=>x.username===editingUsername);
+      if(!u) return;
+      const isLastAdmin = u.role==='admin' && USERS.filter(x=>x.role==='admin').length===1;
+      if(isLastAdmin && role !== 'admin'){ toast('Cannot demote the last administrator.'); return; }
+      await manageUsers({ action:'update', id:u.id, name, role, password: password || undefined });
+      Object.assign(u, { name, role, roleLabel: ROLE_LABELS[role] });
+      // Refresh sidebar and permissions if editing self
+      if(currentUser.id===u.id){
+        currentUser = u;
+        document.getElementById('user-display-name').textContent = u.name;
+        document.getElementById('user-display-role').textContent = u.roleLabel;
+        document.getElementById('user-avatar').textContent = u.name.charAt(0).toUpperCase();
+        applyRoleRestrictions();
+      }
+      toast('User updated.');
+    } else {
+      if(!/^[a-z0-9]+([._-][a-z0-9]+)*$/.test(username)){ toast('Username may only contain letters and numbers, separated by . _ or -'); return; }
+      if(USERS.find(u=>u.username===username)){ toast('Username already exists.'); return; }
+      const { user } = await manageUsers({ action:'create', username, name, role, password });
+      USERS.push({ ...user, roleLabel: ROLE_LABELS[user.role] });
+      toast('User added.');
     }
-    await sb.from('users').update(updatePayload).eq('username', editingUsername);
-    // Refresh sidebar if editing self
-    if(currentUser && currentUser.username===editingUsername){
-      currentUser = USERS[idx];
-      document.getElementById('user-display-name').textContent = currentUser.name;
-      document.getElementById('user-display-role').textContent = currentUser.roleLabel = ROLE_LABELS[role];
-      document.getElementById('user-avatar').textContent = currentUser.name.charAt(0).toUpperCase();
-    }
-    toast(`User "${name}" updated.`);
     cancelUserEdit();
-  } else {
-    // Add mode
-    if(!rawPw){ toast('Password is required for new users.'); return; }
-    if(rawPw.length < 6){ toast('Password must be at least 6 characters.'); return; }
-    if(USERS.find(u=>u.username===username)){ toast('Username already exists.'); return; }
-    const hash = await sha256(rawPw);
-    USERS.push({ username, hash, name, role, roleLabel: ROLE_LABELS[role] });
-    await sb.from('users').insert({ username, password_hash: hash, name, role });
-    document.getElementById('uf-username').value  = '';
-    document.getElementById('uf-name').value      = '';
-    document.getElementById('uf-password').value  = '';
-    toast(`User "${name}" added.`);
+  } catch(err){
+    toast('Could not save user: ' + err.message, 5000);
+  } finally {
+    btn.disabled = false;
   }
-
   renderUsers();
 }
 
 async function deleteUser(username){
   const u = USERS.find(x=>x.username===username);
   if(!u) return;
-  if(currentUser && currentUser.username===username){ toast('Cannot delete your own account.'); return; }
-  if(u.role==='admin' && USERS.filter(x=>x.role==='admin').length===1){
-    toast('Cannot delete the last administrator.'); return;
-  }
+  if(currentUser.id===u.id){ toast('Cannot delete your own account.'); return; }
   if(!confirm(`Delete user "${u.name}" (@${u.username})? This cannot be undone.`)) return;
-  const idx = USERS.findIndex(x=>x.username===username);
-  USERS.splice(idx, 1);
-  await sb.from('users').delete().eq('username', username);
+  try{ await manageUsers({ action:'delete', id:u.id }); }
+  catch(err){ toast('Could not delete user: ' + err.message, 5000); return; }
+  USERS = USERS.filter(x=>x.id!==u.id);
   renderUsers();
-  toast(`User "${u.name}" deleted.`);
+  toast('User deleted.');
 }
 
 // ══════════════════════════════════════════
@@ -2672,7 +2658,10 @@ async function resetAll(){
 // ══════════════════════════════════════════
 //  AUTH
 // ══════════════════════════════════════════
-// Users loaded from Supabase at startup — not hardcoded.
+// Sign-in is handled by Supabase Auth. Roles live in the profiles table and are enforced
+// by database policies; the role checks in this file only decide what to show.
+// Usernames map to an internal login address; must match the manage-users function.
+const LOGIN_DOMAIN = 'mtic275.local';
 let USERS = [];
 
 // Pages/actions each role can access (viewer = read-only)
@@ -2680,60 +2669,56 @@ const WRITE_ROLES = ['admin','accountant'];
 
 let currentUser = null;
 
-async function sha256(str){
-  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(str));
-  return Array.from(new Uint8Array(buf)).map(b=>b.toString(16).padStart(2,'0')).join('');
+function showLoginError(msg){
+  const el = document.getElementById('login-error');
+  el.textContent = msg;
+  el.classList.add('show');
 }
 
 async function doLogin(e){
   e.preventDefault();
-  const uname    = document.getElementById('login-username').value.trim().toLowerCase();
-  const pass     = document.getElementById('login-password').value;
-  const passHash = await sha256(pass);
-  const user     = USERS.find(u => u.username === uname && u.hash === passHash);
-  if(!user){
-    document.getElementById('login-error').classList.add('show');
-    document.getElementById('login-password').value = '';
-    document.getElementById('login-password').focus();
+  const uname = document.getElementById('login-username').value.trim().toLowerCase();
+  const pwEl  = document.getElementById('login-password');
+  document.getElementById('login-error').classList.remove('show');
+  showLoading(true, 'Signing in…');
+  const { data, error } = await sb.auth.signInWithPassword({ email: `${uname}@${LOGIN_DOMAIN}`, password: pwEl.value });
+  pwEl.value = '';
+  if(error){
+    showLoading(false);
+    showLoginError(error.code === 'invalid_credentials' || error.status === 400
+      ? 'Incorrect username or password. Please try again.'
+      : 'Could not sign in: ' + error.message);
+    pwEl.focus();
     return;
   }
-  document.getElementById('login-error').classList.remove('show');
-  currentUser = user;
-  sessionStorage.setItem('ngo_session', JSON.stringify({username: user.username}));
+  await startSession(data.session);
+}
+
+// Load data only once signed in; the database refuses it otherwise.
+async function startSession(session){
+  showLoading(true, 'Checking access…');
+  const { data: profile, error } = await sb.from('profiles').select('id').eq('id', session.user.id).maybeSingle();
+  if(error || !profile){
+    await sb.auth.signOut({ scope:'local' });
+    showLoading(false);
+    showLoginError(error ? 'Could not check your access. Please try again.' : 'This account has no access. Ask an administrator.');
+    return;
+  }
+  if(!await loadAllData()) return;
+  currentUser = USERS.find(u=>u.id===session.user.id);
+  applySettingsToUI();
+  updateCoaSub();
+  populateSelects();
+  renderPNL();
+  renderBalanceSheet();
   showApp();
 }
 
-async function resetAdminPassword(){
-  const newPw = prompt('Enter a new password for the admin account (min 6 characters):');
-  if(!newPw || newPw.length < 6){ if(newPw !== null) alert('Password must be at least 6 characters.'); return; }
-  const hash = await sha256(newPw);
-  // Try update first, then insert if no admin exists
-  const { data: existing } = await sb.from('users').select('username').eq('username','admin').single();
-  let error;
-  if(existing){
-    ({ error } = await sb.from('users').update({ password_hash: hash }).eq('username','admin'));
-  } else {
-    ({ error } = await sb.from('users').insert({ username:'admin', password_hash:hash, name:'Administrator', role:'admin' }));
-  }
-  if(error){ alert('Reset failed: ' + error.message); return; }
-  // Update in-memory user
-  const idx = USERS.findIndex(u=>u.username==='admin');
-  if(idx >= 0) USERS[idx].hash = hash;
-  else USERS.push({ username:'admin', hash, name:'Administrator', role:'admin', roleLabel:'Administrator' });
-  const el = document.getElementById('login-error');
-  el.textContent = 'Admin password updated. You can now sign in.';
-  el.style.background='#dcfce7'; el.style.color='#166534'; el.style.borderColor='#86efac';
-  el.classList.add('show');
-}
-
-function doLogout(){
+async function doLogout(){
   if(!confirm('Sign out?')) return;
   currentUser = null;
-  sessionStorage.removeItem('ngo_session');
-  document.getElementById('login-username').value = '';
-  document.getElementById('login-password').value = '';
-  document.getElementById('login-screen').classList.remove('login-screen-hidden');
-  applyRoleRestrictions();
+  await sb.auth.signOut({ scope:'local' });
+  location.reload(); // clears all loaded data from memory
 }
 
 function showApp(){
@@ -2775,18 +2760,14 @@ function applyRoleRestrictions(){
   if(hint) hint.style.display = canWrite ? 'none' : '';
 }
 
-function checkSession(){
-  const stored = sessionStorage.getItem('ngo_session');
-  if(stored){
-    try{
-      const {username} = JSON.parse(stored);
-      const user = USERS.find(u=>u.username===username);
-      if(user){ currentUser = user; showApp(); return; }
-    }catch(_){}
-  }
-  // No valid session — show login
-  document.getElementById('login-screen').classList.remove('login-screen-hidden');
+async function checkSession(){
+  const { data } = await sb.auth.getSession();
+  if(data.session){ await startSession(data.session); return; }
+  showLoading(false);
 }
+
+// Session expired or revoked: return to the login screen and drop loaded data
+sb.auth.onAuthStateChange(event => { if(event==='SIGNED_OUT' && currentUser) location.reload(); });
 
 // ══════════════════════════════════════════
 //  MEMBERSHIP
@@ -3298,14 +3279,7 @@ async function init(){
   document.getElementById('bk-to').value    = today();
   settings.openingDate = yearStart();
 
-  await loadAllData();
-
-  applySettingsToUI();
-  updateCoaSub();
-  populateSelects();
-  renderPNL();
-  renderBalanceSheet();
-  checkSession();
+  await checkSession();
 }
 
 init();
